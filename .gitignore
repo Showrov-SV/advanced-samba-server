@@ -1,0 +1,27 @@
+# Sensitive configuration
+smb.conf
+*.conf.backup
+*.conf.before-*
+*.conf.project-backup
+
+# Backup files
+backup/
+*.tar
+*.tar.gz
+
+# Logs
+*.log
+
+# Credentials and private databases
+*.tdb
+*.ldb
+secrets.*
+
+# Temporary files
+*.tmp
+*.swp
+*~
+
+# OS files
+.DS_Store
+Thumbs.db
