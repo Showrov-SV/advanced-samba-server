@@ -66,3 +66,31 @@ Academic project for Network Services & System Administration.
 
 ## License
 For academic and educational purposes.
+
+## Web dashboard and CLI
+Flask (unprivileged `sambaadmin` user) calls `ctl.py` through one sudoers rule. The terminal uses the same `ctl.py`.
+
+    sudo ./install.sh YOUR_SAMBA_USER
+    sudo /opt/samba-admin/ctl.py web-account admin        # add "viewer" for read-only
+    sudo systemctl enable --now samba-admin               # stop: sudo systemctl stop samba-admin
+
+Open http://127.0.0.1:5000 on the server. From another PC, use `ssh -L 5000:127.0.0.1:5000 you@server`.
+Do not bind to the LAN without HTTPS.
+
+CLI (`sudo /opt/samba-admin/ctl.py ...`): status, users, user-add U, user-password U, user-enable U,
+user-disable U, user-delete U, access U rw|ro|none, ls, mkdir P, rm P, backup, backups,
+quota, quota-set U SOFT_MB HARD_MB, audit, start, stop, restart, validate.
+Existing commands (smbpasswd, the backup script, cron) work as before.
+
+Tests: `python3 -m unittest discover tests`. Troubleshooting: `journalctl -u samba-admin`.
+
+### Dashboard limitations
+- No schedule editor (your cron job is unchanged) or charts.
+- GUI file actions use the configured `file_user` and do not appear in the Samba audit log.
+- Files up to 100 MB. Not yet tested on a live Samba server.
+
+### Restore, IP rules, upgrade and recovery
+- `restore TIMESTAMP` makes a safety backup, then copies the snapshot over the share. Newer files are kept.
+- `ip-add`, `ip-remove`, `ip-block`, `ip-unblock` change the share's `hosts allow` and UFW port 445 only.
+- Upgrade: rerun `sudo ./install.sh USER`, then `sudo systemctl restart samba-admin`. Remove: `sudo ./uninstall.sh`.
+- Roll back Samba settings: copy a `/etc/samba/smb.conf.before-*` file back, run `testparm`, restart `smbd`.
