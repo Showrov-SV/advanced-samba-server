@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Samba Admin Console</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:wght@400;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<div id="app" class="app" hidden>
+  <aside class="side">
+    <div class="brand">Samba<br>Admin Console</div>
+    <nav id="nav">
+      <a href="#overview">Overview</a>
+      <a href="#users">Users and access</a>
+      <a href="#backups">Backups</a>
+      <a href="#quotas">Storage quotas</a>
+      <a href="#audit">Activity log</a>
+      <a href="#network">Network access</a>
+    </nav>
+  </aside>
+  <section class="main">
+    <h1 id="page-title"></h1>
+    <div id="view" aria-live="polite"></div>
+  </section>
+</div>
+
+<div id="toast" role="status" aria-live="polite"></div>
+<script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,530 @@
+#!/usr/bin/env bash
+# =============================================================================
+# sambactl - command-line manager for the Advanced Samba Server project
+#
+#   sudo sambactl menu              interactive terminal menu
+#   sudo sambactl status            show server status (JSON)
+#   sudo sambactl help              list every command
+#
+# The web panel does not contain any logic of its own: every click calls this
+# script (through a small CGI program), so anything you can click you can also
+# type. All commands print JSON, which you can read with:  sudo sambactl <cmd> | jq .
+#
+#   Feature 1  Access control   user-add, share-add, access-set ...
+#   Feature 2  Backups          backup-run, backup-restore, backup-schedule
+#   Feature 3  Quotas           quota-list, quota-set
+#   Feature 4  Activity log     audit-query (Samba full_audit -> rsyslog -> MySQL)
+#   Feature 5  IP restriction   net-set, net-check
+# =============================================================================
+set -uo pipefail
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export LC_ALL=C
+
+# --- settings (the defaults are right for the installed system) -----------------
+DB="${DB:-sambaadmin}"
+DATA_ROOT="${DATA_ROOT:-/srv/samba}"
+SHARES_ROOT="${SHARES_ROOT:-$DATA_ROOT/shares}"
+RESTORE_ROOT="${RESTORE_ROOT:-$DATA_ROOT/_restored}"
+BACKUP_ROOT="${BACKUP_ROOT:-/backup/samba}"
+BACKUP_SCRIPT="${BACKUP_SCRIPT:-/usr/local/sbin/samba-backup.sh}"
+AUDIT_LOG="${AUDIT_LOG:-/var/log/samba/audit.log}"
+AWK_AUDIT="${AWK_AUDIT:-/usr/local/share/sambactl/audit-import.awk}"
+SMB_CONF="${SMB_CONF:-/etc/samba/smb.conf}"
+CONF_GLOBAL="${CONF_GLOBAL:-/etc/samba/sambaadmin-global.conf}"
+CONF_SHARES="${CONF_SHARES:-/etc/samba/sambaadmin-shares.conf}"
+CRON_FILE="${CRON_FILE:-/etc/cron.d/samba-backup}"
+HTTPD_CONF="${HTTPD_CONF:-/etc/sambaadmin/httpd.conf}"
+
+RE_USER='^[a-z_][a-z0-9_-]{1,30}$'
+RE_SHARE='^[A-Za-z][A-Za-z0-9_-]{1,31}$'
+RE_BACKUP='^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}$'
+RE_TIME='^([01][0-9]|2[0-3]):[0-5][0-9]$'
+RE_NUM='^[0-9]+([.][0-9]+)?$'
+AUDIT_SUCCESS="connect disconnect openat mkdirat renameat unlinkat pwrite"
+AUDIT_FAILURE="connect openat mkdirat renameat unlinkat pwrite"
+DEFAULT_SCHEDULE='{"enabled":false,"frequency":"daily","time":"02:00","weekday":0,"keep":7}'
+DEFAULT_NETWORK='{"enabled":false,"hosts":[],"firewall":false,"ufw_applied":[]}'
+ERRMSG=""
+
+# --- small helpers ------------------------------------------------------------
+die() { jq -n --arg e "$1" '{error:$e}'; exit 1; }
+ok()  { echo '{"ok":true}'; }
+
+# Quote a value for a SQL string. (Names are also validated with strict patterns first.)
+q() { local s=${1//\\/\\\\}; s=${s//\'/\\\'}; printf "'%s'" "$s"; }
+sql() { mysql --batch --skip-column-names "$DB" -e "$1" </dev/null; }
+
+setting_get() { local v; v=$(sql "SELECT value FROM settings WHERE name=$(q "$1")"); if [ -n "$v" ]; then echo "$v"; else echo "$2"; fi; }
+setting_set() { sql "INSERT INTO settings (name,value) VALUES ($(q "$1"),$(q "$2")) ON DUPLICATE KEY UPDATE value=VALUES(value)"; }
+user_exists()  { [ -n "$(sql "SELECT 1 FROM users WHERE username=$(q "$1")")" ]; }
+share_exists() { [ -n "$(sql "SELECT 1 FROM shares WHERE name=$(q "$1")")" ]; }
+need_root() { [ "$EUID" -eq 0 ] || exec sudo "$0" "$@"; }
+
+check_pw() {
+    [ "${#1}" -ge 8 ] || die "Use a password of at least 8 characters."
+}
+
+# =============================================================================
+# Samba configuration (Features 1, 4, 5): generated from the database
+# =============================================================================
+render_global() {
+    echo "# Managed by sambactl. Changes made by hand will be overwritten."
+    local net; net=$(setting_get network "$DEFAULT_NETWORK")
+    if [ "$(jq -r '.enabled and (.hosts|length>0)' <<<"$net")" = true ]; then
+        echo "hosts allow = 127.0.0.1 $(jq -r '.hosts|join(" ")' <<<"$net")"      # Feature 5
+        echo "hosts deny = ALL"
+    fi
+}
+
+render_shares() {
+    echo "# Managed by sambactl. Changes made by hand will be overwritten."
+    local s all writers
+    while read -r s; do
+        [ -n "$s" ] || continue
+        all=$(sql "SELECT username FROM share_access WHERE share_name=$(q "$s") ORDER BY username" | paste -sd' ')
+        writers=$(sql "SELECT username FROM share_access WHERE share_name=$(q "$s") AND level='write' ORDER BY username" | paste -sd' ')
+        echo
+        echo "[$s]"
+        echo "   path = $SHARES_ROOT/$s"
+        echo "   browseable = yes"
+        echo "   guest ok = no"
+        echo "   read only = yes"
+        # an empty 'valid users' would mean "everyone", so fall back to root only
+        echo "   valid users = ${all:-root}"                                         # Feature 1
+        [ -n "$writers" ] && echo "   write list = $writers"
+        echo "   force group = sambashare"
+        echo "   create mask = 0660"
+        echo "   directory mask = 2770"
+        echo "   vfs objects = full_audit"                                           # Feature 4
+        echo "   full_audit:prefix = %u|%I|%S"
+        echo "   full_audit:success = $AUDIT_SUCCESS"
+        echo "   full_audit:failure = $AUDIT_FAILURE"
+        echo "   full_audit:facility = LOCAL5"
+        echo "   full_audit:priority = NOTICE"
+    done < <(sql "SELECT name FROM shares ORDER BY name")
+}
+
+reload_samba() { systemctl reload smbd >/dev/null 2>&1 || smbcontrol all reload-config >/dev/null 2>&1 || true; }
+
+# Write the config, check it with testparm, and roll back if Samba rejects it.
+apply_samba() {
+    local og ns
+    og=$(cat "$CONF_GLOBAL" 2>/dev/null); ns=$(cat "$CONF_SHARES" 2>/dev/null)
+    render_global >"$CONF_GLOBAL"
+    render_shares >"$CONF_SHARES"
+    if ! testparm -s "$SMB_CONF" >/dev/null 2>&1; then
+        printf '%s\n' "$og" >"$CONF_GLOBAL"; printf '%s\n' "$ns" >"$CONF_SHARES"
+        ERRMSG="Samba rejected the configuration, so nothing was changed."
+        return 1
+    fi
+    reload_samba
+}
+
+# =============================================================================
+# Feature 1: users, shares, permissions
+# =============================================================================
+cmd_user_list() {
+    local users shares acc
+    users=$(sql "SELECT username FROM users ORDER BY username" | jq -R -s 'split("\n")|map(select(length>0))')
+    shares=$(sql "SELECT name FROM shares ORDER BY name" | jq -R -s 'split("\n")|map(select(length>0))|map({key:.,value:{read:[],write:[]}})|from_entries')
+    acc=$(sql "SELECT share_name, username, level FROM share_access ORDER BY username" | jq -R -s 'split("\n")|map(select(length>0)|split("\t"))')
+    jq -n --argjson u "$users" --argjson s "$shares" --argjson a "$acc" \
+        '{users:$u, shares:($a|reduce .[] as $r ($s; .[$r[0]][$r[2]] += [$r[1]]))}'
+}
+
+cmd_user_add() {   # usage: user-add NAME   (password is read from standard input)
+    local u=${1:-} pw=""
+    [[ $u =~ $RE_USER ]] || die "Usernames use lowercase letters, digits, - and _ (2 to 31 characters)."
+    IFS= read -r pw || true
+    check_pw "$pw"
+    user_exists "$u" && die "That user already exists."
+    getent passwd "$u" >/dev/null && die "A system account with that name already exists. Pick another name."
+    useradd -M -s /usr/sbin/nologin -G sambashare "$u" 2>/dev/null || die "Could not create the Linux account."
+    if ! printf '%s\n%s\n' "$pw" "$pw" | smbpasswd -s -a "$u" >/dev/null 2>&1; then
+        userdel "$u" 2>/dev/null; die "Could not set the Samba password."
+    fi
+    sql "INSERT INTO users (username) VALUES ($(q "$u"))"
+    ok
+}
+
+cmd_user_passwd() {   # usage: user-passwd NAME   (new password on standard input)
+    local u=${1:-} pw=""
+    [[ $u =~ $RE_USER ]] && user_exists "$u" || die "Unknown user."
+    IFS= read -r pw || true
+    check_pw "$pw"
+    printf '%s\n%s\n' "$pw" "$pw" | smbpasswd -s "$u" >/dev/null 2>&1 || die "Could not change the password."
+    ok
+}
+
+cmd_user_del() {
+    local u=${1:-}
+    [[ $u =~ $RE_USER ]] && user_exists "$u" || die "Unknown user."
+    smbpasswd -x "$u" >/dev/null 2>&1; userdel "$u" 2>/dev/null
+    sql "DELETE FROM users WHERE username=$(q "$u")"          # permissions and quota rows go too (ON DELETE CASCADE)
+    apply_samba || die "$ERRMSG"
+    ok
+}
+
+cmd_share_add() {
+    local n=${1:-}
+    [[ $n =~ $RE_SHARE ]] || die "Share names start with a letter and use letters, digits, - and _ (2 to 32 characters)."
+    case "${n,,}" in global|homes|printers|print\$|ipc\$) die "That name is reserved.";; esac
+    share_exists "$n" && die "That share already exists."
+    mkdir -p "$SHARES_ROOT/$n"
+    chown root:sambashare "$SHARES_ROOT/$n" && chmod 2770 "$SHARES_ROOT/$n"
+    sql "INSERT INTO shares (name) VALUES ($(q "$n"))"
+    apply_samba || die "$ERRMSG"
+    ok
+}
+
+cmd_share_del() {   # the folder and its files are kept on disk
+    local n=${1:-}
+    [[ $n =~ $RE_SHARE ]] && share_exists "$n" || die "Unknown share."
+    sql "DELETE FROM shares WHERE name=$(q "$n")"
+    apply_samba || die "$ERRMSG"
+    ok
+}
+
+cmd_access_set() {   # usage: access-set SHARE USER none|read|write
+    local s=${1:-} u=${2:-} l=${3:-}
+    [[ $l == none || $l == read || $l == write ]] || die "Permission must be none, read or write."
+    [[ $s =~ $RE_SHARE ]] && share_exists "$s" && [[ $u =~ $RE_USER ]] && user_exists "$u" || die "Unknown user or share."
+    sql "DELETE FROM share_access WHERE share_name=$(q "$s") AND username=$(q "$u")"
+    [ "$l" = none ] || sql "INSERT INTO share_access (share_name, username, level) VALUES ($(q "$s"),$(q "$u"),'$l')"
+    apply_samba || die "$ERRMSG"
+    ok
+}
+
+cmd_config_show() {
+    jq -n --arg t "$(printf '# %s\n%s\n\n# %s\n%s\n' "$CONF_GLOBAL" "$(render_global)" "$CONF_SHARES" "$(render_shares)")" '{text:$t}'
+}
+
+# =============================================================================
+# Feature 2: backups
+# =============================================================================
+backups_json() {
+    {
+        if [ -d "$BACKUP_ROOT" ]; then
+            local n s
+            while read -r n; do
+                [ -n "$n" ] || continue
+                s=$(du -sk "$BACKUP_ROOT/$n" 2>/dev/null | cut -f1)
+                echo "$n ${s:-0}"
+            done < <(ls -1 "$BACKUP_ROOT" | grep -E "$RE_BACKUP" | sort -r | head -50)
+        fi
+    } | jq -R -s 'split("\n")|map(select(length>0)|split(" ")|{name:.[0],size_kb:(.[1]|tonumber)})'
+}
+
+cmd_backup_list() {
+    jq -n --argjson b "$(backups_json)" --argjson s "$(setting_get schedule "$DEFAULT_SCHEDULE")" --arg d "$BACKUP_ROOT" \
+        '{backups:$b, schedule:$s, destination:$d}'
+}
+
+cmd_backup_run() {
+    "$BACKUP_SCRIPT" >/dev/null 2>&1 || die "The backup script failed. Check: sudo journalctl -t samba-backup"
+    local path name size
+    path=$(readlink -f "$BACKUP_ROOT/latest"); name=$(basename "$path")
+    size=$(du -sk "$path" 2>/dev/null | cut -f1)
+    sql "INSERT INTO backup_log (name,size_kb,action) VALUES ($(q "$name"),${size:-0},'backup')"
+    ok
+}
+
+cmd_backup_restore() {   # restores into $RESTORE_ROOT/NAME; live files are never overwritten
+    local n=${1:-}
+    [[ $n =~ $RE_BACKUP ]] || die "Invalid backup name."
+    [ -d "$BACKUP_ROOT/$n" ] || die "That backup no longer exists."
+    mkdir -p -m 700 "$RESTORE_ROOT/$n"
+    rsync -a "$BACKUP_ROOT/$n/" "$RESTORE_ROOT/$n/" || die "The restore failed."
+    sql "INSERT INTO backup_log (name,size_kb,action) VALUES ($(q "$n"),0,'restore')"
+    jq -n --arg p "$RESTORE_ROOT/$n" '{ok:true,path:$p}'
+}
+
+cmd_backup_schedule() {   # usage: backup-schedule true|false daily|weekly HH:MM WEEKDAY(0-6) KEEP
+    local en=${1:-} fq=${2:-} tm=${3:-} wd=${4:-} kp=${5:-}
+    [[ $en == true || $en == false ]] || die "Check the schedule settings."
+    [[ $fq == daily || $fq == weekly ]] && [[ $tm =~ $RE_TIME ]] && [[ $wd =~ ^[0-6]$ ]] && [[ $kp =~ ^[0-9]{1,2}$ ]] \
+        && (( 10#$kp >= 1 && 10#$kp <= 60 )) || die "Check the schedule: frequency, time (HH:MM) and keep (1 to 60)."
+    setting_set schedule "$(jq -nc --argjson e "$en" --arg f "$fq" --arg t "$tm" --argjson w "$wd" --argjson k "$((10#$kp))" \
+        '{enabled:$e,frequency:$f,time:$t,weekday:$w,keep:$k}')"
+    if [ "$en" = true ]; then
+        local dow='*'; [ "$fq" = weekly ] && dow=$wd
+        {
+            echo "SHELL=/bin/bash"
+            echo "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+            echo "KEEP=$((10#$kp))"
+            echo "$((10#${tm#*:})) $((10#${tm%:*})) * * $dow root $BACKUP_SCRIPT"
+        } >"$CRON_FILE"
+        chmod 644 "$CRON_FILE"
+    else
+        rm -f "$CRON_FILE"
+    fi
+    ok
+}
+
+# =============================================================================
+# Feature 3: quotas
+# =============================================================================
+quota_json() {
+    local rep rc u s h line
+    rep=$(repquota -u "$DATA_ROOT" 2>/dev/null); rc=$?
+    {
+        while IFS=$'\t' read -r u s h; do
+            [ -n "$u" ] || continue
+            line=$(awk -v u="$u" '$1==u && $2 ~ /^[-+][-+]$/ {print $3, $4, $5}' <<<"$rep")
+            echo "$u ${line:-0 $s $h}"
+        done < <(sql "SELECT u.username, COALESCE(q.soft_kb,0), COALESCE(q.hard_kb,0) FROM users u LEFT JOIN quotas q USING (username) ORDER BY u.username")
+    } | jq -R -s --argjson en "$([ $rc -eq 0 ] && echo true || echo false)" \
+        'split("\n")|map(select(length>0)|split(" ")|{user:.[0],used_kb:(.[1]|tonumber),soft_kb:(.[2]|tonumber),hard_kb:(.[3]|tonumber)})|{rows:.,enabled:$en}'
+}
+cmd_quota_list() { quota_json; }
+
+cmd_quota_set() {   # usage: quota-set USER SOFT_GB HARD_GB   (0 = no limit)
+    local u=${1:-} sg=${2:-0} hg=${3:-0} skb hkb
+    [[ $u =~ $RE_USER ]] && user_exists "$u" || die "Unknown user."
+    [[ $sg =~ $RE_NUM && $hg =~ $RE_NUM ]] || die "Limits must be numbers (in GB). Use 0 for no limit."
+    awk -v a="$sg" -v b="$hg" 'BEGIN{exit !(a<=10000 && b<=10000)}' || die "Limits must be between 0 and 10000 GB."
+    awk -v a="$sg" -v b="$hg" 'BEGIN{exit !(b==0 || a<=b)}' || die "The soft limit cannot be higher than the hard limit."
+    skb=$(awk -v g="$sg" 'BEGIN{printf "%d", g*1048576}'); hkb=$(awk -v g="$hg" 'BEGIN{printf "%d", g*1048576}')
+    setquota -u "$u" "$skb" "$hkb" 0 0 "$DATA_ROOT" 2>/dev/null || die "setquota failed. Is quota enabled on $DATA_ROOT? (see README, Troubleshooting)"
+    sql "INSERT INTO quotas (username,soft_kb,hard_kb) VALUES ($(q "$u"),$skb,$hkb) ON DUPLICATE KEY UPDATE soft_kb=VALUES(soft_kb), hard_kb=VALUES(hard_kb)"
+    ok
+}
+
+# =============================================================================
+# Feature 4: file activity log
+# =============================================================================
+audit_sync() {   # copy new lines from the Samba audit log into MySQL (duplicates are ignored)
+    [ -r "$AUDIT_LOG" ] || return 0
+    local rows
+    rows=$(tail -n 5000 "$AUDIT_LOG" | awk -v year="$(date +%Y)" -v cur_m="$((10#$(date +%m)))" -v cur_d="$((10#$(date +%d)))" -f "$AWK_AUDIT")
+    [ -n "$rows" ] || return 0
+    {
+        echo "INSERT IGNORE INTO audit_events (line_hash,event_time,username,client_ip,share_name,operation,result,detail) VALUES"
+        paste -sd, <<<"$rows"
+        echo ";"
+    } | mysql "$DB"
+}
+
+cmd_audit_sync() { audit_sync; ok; }
+
+cmd_audit_query() {   # usage: audit-query [USER] [OPERATION] [ok|fail] [TEXT] [LIMIT]
+    local u=${1:-} o=${2:-} r=${3:-} t=${4:-} lim=${5:-200} w=() where=""
+    audit_sync
+    if [ -n "$u" ]; then [[ $u =~ $RE_USER ]] || die "Invalid user filter."; w+=("username=$(q "$u")"); fi
+    if [ -n "$o" ]; then [[ $o =~ ^[a-z_]{1,30}$ ]] || die "Invalid action filter."; w+=("operation=$(q "$o")"); fi
+    if [ -n "$r" ]; then [[ $r == ok || $r == fail ]] || die "Invalid result filter."; w+=("result='$r'"); fi
+    if [ -n "$t" ]; then
+        t=${t:0:100}; t=${t//\\/\\\\}; t=${t//%/\\%}; t=${t//_/\\_}
+        w+=("(detail LIKE CONCAT('%',$(q "$t"),'%') OR share_name LIKE CONCAT('%',$(q "$t"),'%'))")
+    fi
+    [[ $lim =~ ^[0-9]{1,4}$ ]] && (( 10#$lim >= 1 && 10#$lim <= 1000 )) || lim=200
+    local c; for c in "${w[@]}"; do where+="${where:+ AND }$c"; done
+    sql "SELECT DATE_FORMAT(event_time,'%Y-%m-%d %H:%i:%s'), username, client_ip, share_name, operation, result, detail
+         FROM audit_events ${where:+WHERE $where} ORDER BY event_time DESC, id DESC LIMIT $((10#$lim))" \
+    | jq -R -s 'split("\n")|map(select(length>0)|split("\t")|{time:.[0],user:.[1],ip:.[2],share:.[3],op:.[4],result:.[5],detail:(.[6:]|join(" "))})|{events:.,source:"MySQL table audit_events"}'
+}
+
+# =============================================================================
+# Feature 5: IP restriction
+# =============================================================================
+valid_host() {   # IPv4 address or IPv4/prefix
+    local h=$1 ip=${1%%/*} p="" o
+    [[ $h == */* ]] && p=${h#*/}
+    [[ $ip =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+    for o in "${BASH_REMATCH[@]:1}"; do (( 10#$o <= 255 )) || return 1; done
+    if [ -n "$p" ]; then [[ $p =~ ^[0-9]{1,2}$ ]] && (( 10#$p <= 32 )) || return 1; fi
+    return 0
+}
+ip2int() { local IFS=.; set -- $1; echo $(( (10#$1<<24) + (10#$2<<16) + (10#$3<<8) + 10#$4 )); }
+in_net() {
+    local ip=$1 net=$2 p=32 mask
+    [[ $net == */* ]] && p=${net#*/}
+    mask=$(( p == 0 ? 0 : (0xFFFFFFFF << (32 - 10#$p)) & 0xFFFFFFFF ))
+    (( ($(ip2int "$ip") & mask) == ($(ip2int "${net%%/*}") & mask) ))
+}
+
+apply_firewall() {
+    local net h prev=() hosts=() hjson
+    net=$(setting_get network "$DEFAULT_NETWORK")
+    mapfile -t prev < <(jq -r '.ufw_applied[]?' <<<"$net")
+    mapfile -t hosts < <(jq -r '.hosts[]?' <<<"$net")
+    if [ "$(jq -r '.enabled and .firewall and (.hosts|length>0)' <<<"$net")" != true ]; then
+        for h in "${prev[@]}"; do ufw delete allow from "$h" to any port 445 proto tcp >/dev/null 2>&1; done
+        ufw delete deny 445/tcp >/dev/null 2>&1
+        net=$(jq -c '.ufw_applied=[]' <<<"$net")
+    else
+        ufw default deny incoming >/dev/null 2>&1
+        ufw allow 22/tcp >/dev/null 2>&1                       # never lock the administrator out of SSH
+        for h in "${prev[@]}"; do
+            printf '%s\n' "${hosts[@]}" | grep -qxF "$h" || ufw delete allow from "$h" to any port 445 proto tcp >/dev/null 2>&1
+        done
+        for h in "${hosts[@]}"; do ufw allow from "$h" to any port 445 proto tcp >/dev/null 2>&1; done
+        ufw delete deny 445/tcp >/dev/null 2>&1; ufw deny 445/tcp >/dev/null 2>&1    # deny last, so allow rules match first
+        ufw --force enable >/dev/null 2>&1
+        hjson=$(printf '%s\n' "${hosts[@]}" | jq -R . | jq -sc .)
+        net=$(jq -c --argjson h "$hjson" '.ufw_applied=$h' <<<"$net")
+    fi
+    setting_set network "$net"
+}
+
+cmd_net_get() { setting_get network "$DEFAULT_NETWORK"; }
+
+cmd_net_set() {   # usage: net-set true|false(restrict) true|false(firewall) [HOST ...]
+    local en=${1:-} fw=${2:-} h hosts=() hjson old new
+    shift 2 2>/dev/null || true
+    [[ $en == true || $en == false ]] && [[ $fw == true || $fw == false ]] || die "Check the network settings."
+    for h in "$@"; do
+        valid_host "$h" || die "'$h' is not a valid IP address or subnet (example: 192.168.1.10 or 192.168.1.0/24)."
+        hosts+=("$h")
+    done
+    [ "${#hosts[@]}" -le 50 ] || die "Use up to 50 addresses."
+    [ "$en" = false ] || [ "${#hosts[@]}" -gt 0 ] || die "Add at least one allowed address before turning restrictions on."
+    old=$(setting_get network "$DEFAULT_NETWORK")
+    hjson='[]'; [ "${#hosts[@]}" -gt 0 ] && hjson=$(printf '%s\n' "${hosts[@]}" | awk '!s[$0]++' | jq -R . | jq -sc .)
+    new=$(jq -c --argjson e "$en" --argjson f "$fw" --argjson h "$hjson" '.enabled=$e|.firewall=$f|.hosts=$h' <<<"$old")
+    setting_set network "$new"
+    if ! apply_samba; then setting_set network "$old"; die "$ERRMSG"; fi
+    apply_firewall
+    jq -n --argjson h "$hjson" '{ok:true,hosts:$h}'
+}
+
+cmd_net_check() {
+    local ip=${1:-} net h
+    valid_host "$ip" && [[ $ip != */* ]] || die "Enter a valid IP address, for example 192.168.1.50."
+    net=$(setting_get network "$DEFAULT_NETWORK")
+    if [ "$(jq -r .enabled <<<"$net")" != true ]; then
+        jq -n '{allowed:true,reason:"Restrictions are off, so every address can reach the server."}'; return
+    fi
+    for h in 127.0.0.1 $(jq -r '.hosts[]' <<<"$net"); do
+        if in_net "$ip" "$h"; then jq -n --arg r "Matches $h." '{allowed:true,reason:$r}'; return; fi
+    done
+    jq -n '{allowed:false,reason:"Not on the allowed list, so Samba would refuse this connection."}'
+}
+
+# =============================================================================
+# Status
+# =============================================================================
+cmd_status() {
+    audit_sync
+    local smbd=false sessions=0 ufw=false used=0 total=0 recent q qusers qnear last
+    systemctl is-active --quiet smbd 2>/dev/null && smbd=true
+    sessions=$(smbstatus -b 2>/dev/null | grep -cE '^[0-9]+ ' || true)
+    ufw status 2>/dev/null | head -1 | grep -q 'Status: active' && ufw=true
+    read -r used total < <(df -B1 --output=used,size "$DATA_ROOT" 2>/dev/null | tail -1) || true
+    recent=$(sql "SELECT COUNT(*) FROM audit_events WHERE event_time >= NOW() - INTERVAL 1 DAY")
+    q=$(quota_json)
+    qusers=$(jq '[.rows[]|select(.soft_kb>0 or .hard_kb>0)]|length' <<<"$q")
+    qnear=$(jq '[.rows[]|select((.soft_kb>0 and .used_kb>=.soft_kb) or (.hard_kb>0 and .used_kb>=.hard_kb*0.9))]|length' <<<"$q")
+    last=$(backups_json | jq -r '.[0].name // empty')
+    jq -n --argjson smbd "$smbd" --argjson sessions "${sessions:-0}" --argjson ufw "$ufw" \
+          --argjson used "${used:-0}" --argjson total "${total:-0}" --argjson recent "${recent:-0}" \
+          --argjson users "$(sql 'SELECT COUNT(*) FROM users')" --argjson shares "$(sql 'SELECT COUNT(*) FROM shares')" \
+          --argjson qen "$(jq .enabled <<<"$q")" --argjson qusers "$qusers" --argjson qnear "$qnear" \
+          --arg last "$last" --argjson schedule "$(setting_get schedule "$DEFAULT_SCHEDULE")" \
+          --argjson network "$(setting_get network "$DEFAULT_NETWORK")" \
+        '{smbd:$smbd, sessions:$sessions, disk:{used:$used,total:$total}, ufw:$ufw, demo:false, users:$users, shares:$shares,
+          last_backup:(if $last=="" then null else $last end), schedule:$schedule, quota_enabled:$qen, quota_users:$qusers,
+          quota_near:$qnear, audit_recent:$recent, network:$network}'
+}
+
+# =============================================================================
+# Admin password for the web panel
+# =============================================================================
+cmd_set_web_password() {
+    local p1 p2 hash
+    read -rsp "New admin password for the web panel (min 8 chars): " p1; echo
+    read -rsp "Repeat password: " p2; echo
+    if [ "$p1" != "$p2" ] || [ "${#p1}" -lt 8 ]; then echo "Passwords did not match or were too short."; exit 1; fi
+    hash=$(printf '%s' "$p1" | openssl passwd -1 -stdin)
+    mkdir -p "$(dirname "$HTTPD_CONF")"
+    # Only this computer may connect (A:127.0.0.1, D:*), and the user name is "admin".
+    printf 'A:127.0.0.1\nD:*\n/:admin:%s\n' "$hash" >"$HTTPD_CONF"
+    chown root:sambaweb "$HTTPD_CONF" 2>/dev/null; chmod 640 "$HTTPD_CONF"
+    echo "Saved. Sign in to the web panel as user 'admin'."
+}
+
+# =============================================================================
+# Interactive terminal menu
+# =============================================================================
+show() { jq -r 'if .error then "ERROR: " + .error elif .ok then "Done." else . end' 2>/dev/null; }
+tbl() { if command -v column >/dev/null 2>&1; then column -t -s$'\t'; else cat; fi; }
+pause() { read -rp "Press Enter to continue..." _; }
+
+cmd_menu() {
+    local c u p s l n e
+    while true; do
+        clear 2>/dev/null
+        cat <<'EOF'
+=========== Advanced Samba Server ===========
+  1) Server status            7) Quotas (list)
+  2) Add user                 8) Set a quota
+  3) Delete user              9) Activity log (latest 20)
+  4) Create share            10) Allowed IP addresses
+  5) Set user permission     11) Check an IP address
+  6) Back up now             12) Backups (list)
+  0) Exit
+=============================================
+EOF
+        read -rp "Choose: " c
+        case $c in
+            1) (cmd_status) | jq . ;;
+            2) read -rp "Username: " u; read -rsp "Password (min 8): " p; echo
+               printf '%s\n' "$p" | (cmd_user_add "$u") | show ;;
+            3) (cmd_user_list) | jq -r '.users[]'; read -rp "Delete which user: " u; (cmd_user_del "$u") | show ;;
+            4) read -rp "Share name: " s; (cmd_share_add "$s") | show ;;
+            5) (cmd_user_list) | jq -r '"Users: " + (.users|join(", ")) + "\nShares: " + (.shares|keys|join(", "))'
+               read -rp "Share: " s; read -rp "User: " u; read -rp "Permission (none/read/write): " l
+               (cmd_access_set "$s" "$u" "$l") | show ;;
+            6) echo "Backing up..."; (cmd_backup_run) | show ;;
+            7) (cmd_quota_list) | jq -r '.rows[] | [.user, (.used_kb/1024|floor|tostring)+" MB used", "soft "+(.soft_kb/1048576|tostring)+" GB", "hard "+(.hard_kb/1048576|tostring)+" GB"] | @tsv' | tbl ;;
+            8) read -rp "User: " u; read -rp "Soft limit in GB (0 = none): " s; read -rp "Hard limit in GB (0 = none): " l
+               (cmd_quota_set "$u" "$s" "$l") | show ;;
+            9) (cmd_audit_query "" "" "" "" 20) | jq -r '.events[] | [.time, .user, .ip, .share, .op, .result, .detail] | @tsv' | tbl ;;
+            10) (cmd_net_get) | jq . ;
+               read -rp "Change it? (y/N): " e
+               if [ "$e" = y ]; then
+                   read -rp "Restrict to these addresses only? (true/false): " e
+                   read -rp "Addresses separated by spaces: " n
+                   # shellcheck disable=SC2086
+                   (cmd_net_set "$e" false $n) | show
+               fi ;;
+            11) read -rp "IP address: " u; (cmd_net_check "$u") | jq -r '(if .allowed then "ALLOWED: " else "BLOCKED: " end) + (.reason // .error)' ;;
+            12) (cmd_backup_list) | jq -r '.backups[] | [.name, (.size_kb/1024|floor|tostring)+" MB"] | @tsv' | tbl ;;
+            0|q) exit 0 ;;
+            *) echo "Unknown choice." ;;
+        esac
+        echo; pause
+    done
+}
+
+cmd_help() {
+    cat <<'EOF'
+sambactl commands (run with sudo; output is JSON unless noted)
+
+  status                                   overall server status
+  menu                                     interactive terminal menu
+  user-list | user-add NAME | user-passwd NAME | user-del NAME     (password read from stdin)
+  share-add NAME | share-del NAME
+  access-set SHARE USER none|read|write
+  config-show                              the generated Samba configuration
+  backup-list | backup-run | backup-restore NAME
+  backup-schedule true|false daily|weekly HH:MM WEEKDAY(0-6) KEEP
+  quota-list | quota-set USER SOFT_GB HARD_GB
+  audit-sync | audit-query [USER] [ACTION] [ok|fail] [TEXT] [LIMIT]
+  net-get | net-set true|false true|false [IP ...] | net-check IP
+  set-web-password                         set the admin password of the web panel
+EOF
+}
+
+# =============================================================================
+# Entry point
+# =============================================================================
+cmd=${1:-help}; shift || true
+case $cmd in
+    help|-h|--help) cmd_help; exit 0 ;;
+    set-web-password) need_root "$cmd" "$@"; cmd_set_web_password; exit 0 ;;
+esac
+need_root "$cmd" "$@"
+mysql "$DB" -e "SELECT 1" >/dev/null 2>&1 || die "Cannot reach the MySQL database '$DB'. Is the mysql service running?"
+fn="cmd_${cmd//-/_}"
+if declare -F "$fn" >/dev/null && [ "$fn" != cmd_help ]; then "$fn" "$@"; else die "Unknown command '$cmd'. Try: sambactl help"; fi
