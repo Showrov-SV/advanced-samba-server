@@ -1,0 +1,13 @@
+{% extends "base.html" %}{% block content %}
+<div class="row g-3 mb-3">
+<div class="col-lg-6"><div class="card h-100"><div class="card-header">My folders</div><div class="card-body" id="shares"></div></div></div>
+<div class="col-lg-6"><div class="card h-100"><div class="card-header">My storage</div><div class="card-body" id="quota"></div></div></div></div>
+<div class="card"><div class="card-header">My recent file activity</div><div class="table-responsive"><table class="table mb-0"><thead><tr><th>Time</th><th>Folder</th><th>Action</th><th>File</th></tr></thead><tbody id="act"></tbody></table></div></div>
+{% endblock %}
+{% block scripts %}<script>
+(async()=>{try{const d=await api('GET','/api/me');
+ shares.innerHTML=d.shares.length?d.shares.map(s=>`<div class="d-flex justify-content-between border-bottom py-2"><span><b>${esc(s.name)}</b> <span class="text-muted small">${esc(s.comment)}</span><div class="path text-muted">\\\\${location.hostname}\\${esc(s.name)}</div></span>${badge(s.mode==='rw'?'read / write':'read only',s.mode==='rw'?'success':'secondary')}</div>`).join(''):'<span class="text-muted">No folders assigned to you yet.</span>';
+ const q=d.quota;quota.innerHTML=q?`<div class="mb-2">Used <b>${fmtBytes(q.used)}</b>${q.limit?' of <b>'+fmtBytes(q.limit)+'</b> - remaining <b>'+fmtBytes(q.remaining)+'</b>':' (no limit set)'}</div>${quotaBar(q)}${q.level==='warning'||q.level==='danger'?'<div class="alert alert-'+(q.level==='danger'?'danger':'warning')+' py-2 mt-3 mb-0">You are close to or over your storage limit.</div>':''}`:'<span class="text-muted">No quota information.</span>';
+document.getElementById('act').innerHTML=d.activity.length?d.activity.map(r=>`<tr><td class="text-nowrap">${esc(r.ts)}</td><td>${esc(r.share)}</td><td>${actionBadge(r.action)}</td><td class="path">${esc(r.path)}</td></tr>`).join(''):empty(4,'No activity yet');
+}catch(e){toast(e.message,'danger');}})();
+</script>{% endblock %}

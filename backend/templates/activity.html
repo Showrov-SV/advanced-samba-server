@@ -1,0 +1,28 @@
+{% extends "base.html" %}{% block content %}
+<div class="card mb-3"><div class="card-body"><div class="row g-2">
+ <div class="col-md-3"><input id="f_q" class="form-control" placeholder="Search file, user or IP"></div>
+ <div class="col-md-2"><select id="f_user" class="form-select"><option value="">All users</option></select></div>
+ <div class="col-md-2"><select id="f_share" class="form-select"><option value="">All folders</option></select></div>
+ <div class="col-md-2"><select id="f_action" class="form-select"><option value="">All actions</option><option>read</option><option>write</option><option>mkdir</option><option>delete</option><option>rename</option></select></div>
+ <div class="col-md-3 d-flex gap-1"><input id="f_from" type="date" class="form-control"><input id="f_to" type="date" class="form-control"></div></div>
+ <div class="form-text mt-2">"write" means a file was opened for writing (created or modified); "read" can include Windows Explorer previews. Updates automatically every 5 seconds.</div></div></div>
+<div class="card"><div class="table-responsive"><table class="table table-hover mb-0"><thead><tr><th>Time</th><th>User</th><th>IP</th><th>Folder</th><th>Action</th><th>File</th></tr></thead><tbody id="rows"></tbody></table></div>
+<div class="card-footer d-flex justify-content-between align-items-center"><span class="small text-muted" id="count"></span>
+ <span><button id="prev" class="btn btn-sm btn-outline-secondary">&laquo; Newer</button> <button id="next" class="btn btn-sm btn-outline-secondary">Older &raquo;</button></span></div></div>
+{% endblock %}
+{% block scripts %}<script>
+let off=0;const LIM=50;
+async function load(){
+ const p=new URLSearchParams({limit:LIM,offset:off,q:f_q.value,user:f_user.value,share:f_share.value,action:f_action.value,from:f_from.value,to:f_to.value});
+ const d=await api('GET','/api/activity?'+p);
+ rows.innerHTML=d.rows.length?d.rows.map(r=>`<tr><td class="text-nowrap">${esc(r.ts)}</td><td>${esc(r.user)}</td><td>${esc(r.ip)}</td><td>${esc(r.share)}</td><td>${actionBadge(r.action)}</td><td class="path">${esc(r.path)}</td></tr>`).join(''):empty(6,'No matching activity');
+ count.textContent=d.total?`Showing ${off+1}-${Math.min(off+LIM,d.total)} of ${d.total}`:'0 events';
+ prev.disabled=off===0;next.disabled=off+LIM>=d.total;
+}
+async function filters(){const [u,s]=await Promise.all([api('GET','/api/users'),api('GET','/api/shares')]);
+ u.users.forEach(x=>f_user.add(new Option(x.username,x.username)));s.shares.forEach(x=>f_share.add(new Option(x.name,x.name)));}
+const refresh=()=>load().catch(e=>toast(e.message,'danger'));
+let t;[f_q,f_user,f_share,f_action,f_from,f_to].forEach(el=>el.addEventListener('input',()=>{off=0;clearTimeout(t);t=setTimeout(refresh,250);}));
+prev.onclick=()=>{off=Math.max(0,off-LIM);refresh();};next.onclick=()=>{off+=LIM;refresh();};
+filters().then(refresh);setInterval(()=>{if(off===0)refresh();},5000);
+</script>{% endblock %}

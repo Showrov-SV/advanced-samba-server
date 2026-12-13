@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Login - Advance Samba</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='vendor/bootstrap.min.css') }}">
+<link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}"></head>
+<body><div class="login-wrap"><div class="card login-card p-4">
+<h4 class="mb-1">Advance Samba</h4><p class="text-muted">Sign in to the dashboard</p>
+{% if error %}<div class="alert alert-danger py-2">{{ error }}</div>{% endif %}
+<form method="post" autocomplete="off">
+<div class="mb-3"><label class="form-label">Username</label><input name="username" class="form-control" required autofocus autocapitalize="none"></div>
+<div class="mb-3"><label class="form-label">Password</label><input name="password" type="password" class="form-control" required></div>
+<button class="btn btn-primary w-100">Sign in</button></form>
+<p class="small text-muted mt-3 mb-0">Same username and password you use in Windows File Explorer.</p></div></div></body></html>

@@ -1,0 +1,237 @@
+=====================================================================
+ ADVANCE SAMBA PROJECT - RUN GUIDE (simple version)
+=====================================================================
+ [UBUNTU]  = type in the Terminal inside your Ubuntu VirtualBox VM
+ [WINDOWS] = type in PowerShell (or CMD) on Windows 11
+ [VBOX]    = VirtualBox Manager window
+ Run commands ONE AT A TIME. Words in CAPITALS (UBUNTU_IP) are placeholders.
+
+ THE WHOLE THING IN 6 STEPS
+   1. VirtualBox: give the VM a Host-Only network adapter        (Part 1)
+   2. Get the zip into Ubuntu and unzip it                       (Part 2)
+   3. [UBUNTU]  sudo bash scripts/install.sh                     (Part 3)
+   4. Browser: open http://localhost:5000 and create your account (Part 4)
+   5. Windows File Explorer: \\UBUNTU_IP\shared                  (Part 5)
+   6. Drag files both ways                                       (Part 6)
+
+---------------------------------------------------------------------
+PART 1 - VIRTUALBOX NETWORK  (most connection problems come from here)
+---------------------------------------------------------------------
+Use TWO adapters:  Adapter 1 = NAT (internet), Adapter 2 = Host-only
+(a private link between Windows and Ubuntu that always works).
+
+ 1.1 [VBOX] Shut the VM down (Machine > ACPI Shutdown).
+ 1.2 [VBOX] VM > Settings > Network.
+       Adapter 1: Enable Network Adapter, Attached to: NAT
+       Adapter 2: Enable Network Adapter, Attached to: Host-only Adapter
+                  (Name: VirtualBox Host-Only Ethernet Adapter)
+     If the Name list is empty: File > Tools > Network Manager > Host-only
+     Networks > Create (keep DHCP Server ON). Then OK.
+ 1.3 [VBOX] Start the VM and log in.
+ 1.4 [UBUNTU] Find the address:
+        ip -4 addr
+     Look for an address that starts with 192.168.56.  (example 192.168.56.101)
+     That is your UBUNTU_IP. Write it down.
+     If you see no 192.168.56.x address:
+        nmcli device status
+        sudo nmcli device connect enp0s8
+        ip -4 addr
+     (If your adapter has another name than enp0s8, use the name shown.)
+ 1.5 [WINDOWS] Check the connection (replace UBUNTU_IP):
+        ping UBUNTU_IP
+     "Reply from ..." = good.
+ (Alternative: Adapter 1 = "Bridged Adapter" also works on most home networks.)
+
+---------------------------------------------------------------------
+PART 2 - GET THE PROJECT INTO UBUNTU
+---------------------------------------------------------------------
+ Option A (easiest): open claude.ai in Firefox INSIDE Ubuntu and download the
+   zip again. It lands in ~/Downloads.
+        [UBUNTU] mkdir -p ~/Desktop
+        [UBUNTU] cp ~/Downloads/advance-samba-project.zip ~/Desktop/
+
+ Option B: send it from Windows with scp.
+        [UBUNTU] sudo apt update
+        [UBUNTU] sudo apt install -y openssh-server
+        [WINDOWS] cd $HOME\Downloads
+        [WINDOWS] scp advance-samba-project.zip YOUR_UBUNTU_USERNAME@UBUNTU_IP:~/Desktop/
+        (YOUR_UBUNTU_USERNAME is the name you log into Ubuntu with. Type "yes"
+         when asked, then your Ubuntu password.)
+
+ Then unzip:
+        [UBUNTU] sudo apt install -y unzip
+        [UBUNTU] cd ~/Desktop
+        [UBUNTU] unzip advance-samba-project.zip
+        [UBUNTU] cd advance-samba-project
+
+---------------------------------------------------------------------
+PART 3 - INSTALL (one command)
+---------------------------------------------------------------------
+        [UBUNTU] cd ~/Desktop/advance-samba-project
+        [UBUNTU] sudo bash scripts/install.sh
+
+ Takes a few minutes (needs internet - the NAT adapter provides it).
+ It installs Samba and everything else, BACKS UP your old /etc/samba/smb.conf,
+ starts the dashboard as an always-on service and runs a self-check.
+ At the end you must see:
+        =============== INSTALLED SUCCESSFULLY ===============
+ with every self-check line marked [ OK ].
+ If it says INSTALL FAILED or any [FAIL]: run the same command again; if it
+ still fails run   sudo bash scripts/diagnose.sh   and send me the output.
+ The dashboard starts by itself every time Ubuntu boots - nothing to start.
+
+---------------------------------------------------------------------
+PART 4 - CREATE YOUR ACCOUNT (first time only, in the browser)
+---------------------------------------------------------------------
+ 4.1 [UBUNTU] Open Firefox: http://localhost:5000
+     (or from Windows: http://UBUNTU_IP:5000)
+ 4.2 The "First-time setup" page appears. Type:
+        Username : sambaadmin      (lowercase; not "admin" or "root")
+        Password : at least 8 characters
+     Click "Create account & start".
+ This ONE username/password is used for BOTH the dashboard AND Windows.
+ A shared folder named "shared" is created for you automatically.
+ Do this step right after installing (anyone who reaches the page first could
+ create the account).
+
+ Later logins: http://UBUNTU_IP:5000 > the same username and password.
+ Forgot the password?
+        [UBUNTU] cd ~/Desktop/advance-samba-project
+        [UBUNTU] sudo bash scripts/reset_password.sh sambaadmin
+
+---------------------------------------------------------------------
+PART 5 - CONNECT FROM WINDOWS 11
+---------------------------------------------------------------------
+ The dashboard front page has a box "Connect from Windows" with the exact
+ address to copy. It looks like  \\192.168.56.101\shared
+
+ 5.1 [WINDOWS] Open File Explorer, click the address bar, type:
+        \\UBUNTU_IP\shared
+     press Enter.
+ 5.2 Windows asks for credentials:
+        User name: sambaadmin      Password: (what you chose in Part 4)
+     Tick "Remember my credentials". The folder opens.
+     TIP: if Windows says the password is wrong, type the user name as
+        UBUNTU_IP\sambaadmin        (example 192.168.56.101\sambaadmin)
+ 5.3 Optional drive letter  [WINDOWS CMD]:
+        net use Z: \\UBUNTU_IP\shared /user:sambaadmin
+     (remove later with:  net use Z: /delete)
+
+---------------------------------------------------------------------
+PART 6 - SHARE FILES BOTH WAYS
+---------------------------------------------------------------------
+ WINDOWS -> UBUNTU
+   1. [WINDOWS] Drag a file into the open \\UBUNTU_IP\shared window.
+   2. [UBUNTU]  ls -l /srv/samba/shared      <- the file is listed.
+ UBUNTU -> WINDOWS
+   1. [UBUNTU] cd ~/Desktop/advance-samba-project
+   2. [UBUNTU] sudo bash scripts/send_to_share.sh ~/Desktop/myfile.txt
+      (works for folders too; second word = share name, default "shared")
+   3. [WINDOWS] press F5 in the share window: the file is there.
+ Both directions use the same shared folder.
+
+ UBUNTU READS A FOLDER SHARED BY WINDOWS (optional):
+   1. [WINDOWS] Create C:\TransferToUbuntu > right-click > Properties > Sharing >
+      Advanced Sharing > Share this folder (name TransferToUbuntu) > Permissions >
+      Full Control for your Windows user. Your Windows account needs a password.
+   2. [WINDOWS PowerShell as Administrator] let the firewall allow it:
+        Get-NetConnectionProfile
+        Set-NetConnectionProfile -InterfaceAlias "VirtualBox Host-Only Network" -NetworkCategory Private
+      (use the InterfaceAlias that the first command shows)
+   3. [UBUNTU] bash scripts/mount_windows_share.sh 192.168.56.1 TransferToUbuntu YOUR_WINDOWS_USERNAME
+        ls ~/windows-share            <- Windows files
+        cp ~/Desktop/a.txt ~/windows-share/    <- appears in C:\TransferToUbuntu
+        sudo umount ~/windows-share   <- when finished
+
+---------------------------------------------------------------------
+PART 7 - TRY THE FIVE FEATURES (all in the dashboard)
+---------------------------------------------------------------------
+ A. USERS / ACCESS: Users page > add user "bob" (password 8+ chars).
+    Shared Folders page: set bob = Read only, you = Read / Write.
+    In Windows run  net use * /delete  then open the share as bob: he can read
+    but gets "permission denied" when saving. Disable bob (Users page): login fails.
+ B. BACKUP: Backups page > Run backup > a row with status OK appears. Delete a
+    file in the share, click Restore: the file comes back. Set a schedule
+    (Daily 02:00) > Save.
+ C. QUOTA: Quotas page: set your user to 5 MB, copy a 6 MB file from Windows:
+    the bar turns red. NOTE: this WARNS but does not block the upload unless you
+    enable filesystem quotas (Part 10).
+ D. FILE ACTIVITY: upload, rename and delete a file from Windows, open "File
+    Activity": user, IP, folder, action and file are listed. Use search/filters.
+ E. IP ACCESS: IP Access page > enter your Windows address (run ipconfig, take the
+    "VirtualBox Host-Only" one, normally 192.168.56.1) > Block. In Windows
+    run  net use * /delete  and try the share: refused. The dashboard itself still
+    opens. Remove the rule: it works again.
+    Warning: an "Allow" rule means ONLY those addresses can use Samba.
+
+---------------------------------------------------------------------
+PART 8 - DAILY USE
+---------------------------------------------------------------------
+ Dashboard status ........ sudo systemctl status advance-samba-dashboard
+ Stop dashboard .......... sudo systemctl stop advance-samba-dashboard
+ Start dashboard ......... sudo systemctl start advance-samba-dashboard
+ Restart dashboard ....... sudo systemctl restart advance-samba-dashboard
+ Stop / start Samba ...... sudo systemctl stop smbd nmbd   /   sudo systemctl start smbd nmbd
+ Dashboard log ........... sudo journalctl -u advance-samba-dashboard -n 50
+ Check everything ........ sudo bash scripts/diagnose.sh
+ Start the setup page again (keeps Samba users and files):
+                           sudo bash scripts/reset_login.sh
+ Remove the project and restore your original Samba config:
+                           sudo bash scripts/uninstall.sh
+ After you edit any project file, run  sudo bash scripts/install.sh  again.
+ Where things are: shared folders /srv/samba/NAME, backups /var/backups/advance-samba,
+ activity log /var/log/advance-samba/audit.log, installed app /opt/advance-samba,
+ dashboard data /var/lib/advance-samba.
+
+---------------------------------------------------------------------
+PART 9 - PROBLEMS AND FIXES
+---------------------------------------------------------------------
+First step for ANY problem:   sudo bash scripts/diagnose.sh
+It marks every broken item with [FAIL] and says what to run.
+
+Dashboard: "Username ... does not exist"  -> use the username from the setup page
+   (lowercase). If you never completed setup, just do it.
+Dashboard: "Wrong password for this username" -> use the password you typed on
+   the setup page. Forgot it: sudo bash scripts/reset_password.sh USERNAME
+Dashboard: "Too many wrong attempts" -> wait 5 minutes.
+Dashboard does not open from Windows (but works in Ubuntu)
+   -> sudo systemctl restart advance-samba-dashboard
+   -> check the address: http://UBUNTU_IP:5000 (http, not https)
+   -> sudo ufw status : if "active", run  sudo ufw allow from 192.168.56.0/24 to any port 5000 proto tcp
+Windows: "Windows cannot access \\UBUNTU_IP" / error 0x80070035
+   -> ping UBUNTU_IP fails: fix the VirtualBox network (Part 1)
+   -> [WINDOWS] Test-NetConnection UBUNTU_IP -Port 445   must say True
+   -> [UBUNTU] sudo systemctl restart smbd
+   -> IP Access page: your Windows address must not be blocked
+Windows: "username or password is incorrect"
+   -> use the dashboard username and password; try UBUNTU_IP\username as the user name
+   -> [WINDOWS CMD] net use * /delete   then try again (old saved login)
+   -> the user may be disabled (Users page > Enable)
+Windows: error 1219 "Multiple connections..." -> net use * /delete
+Windows: opens the share but cannot save -> that user is "Read only" for the folder
+   (Shared Folders page).
+install.sh fails at step 1 -> no internet: enable the NAT adapter, then:
+   sudo apt update   and run the installer again.
+File Activity is empty -> sudo systemctl restart rsyslog smbd ; reconnect from Windows
+   and touch a file. Only access through Samba is recorded.
+Backup FAIL -> sudo tail /var/log/advance-samba/backup.log ; df -h (disk full?)
+Locked yourself out with an Allow rule:
+   sudo /opt/advance-samba/scripts/sambactl.sh ip-remove THE.IP.OR.RANGE
+Samba config broken -> testparm -s ; older copies in /etc/advance-samba/conf-backups ;
+   your original: /etc/samba/smb.conf.original-*
+
+---------------------------------------------------------------------
+PART 10 - OPTIONAL
+---------------------------------------------------------------------
+ UFW firewall: sudo bash scripts/enable_ufw.sh   (allows SSH, dashboard and Samba
+   only from 192.168.56.0/24, asks before enabling). Not tested in development.
+ Enforce quotas (so uploads over the limit are refused):
+   Take a VirtualBox snapshot first. Not tested in development.
+   sudo cp /etc/fstab /etc/fstab.bak
+   sudo nano /etc/fstab        (on the line for "/", change  defaults  to  defaults,usrquota)
+   sudo mount -o remount /
+   sudo quotacheck -cum /
+   sudo quotaon -v /
+   Reload the Quotas page: it should say "Linux filesystem quotas are active".
+   If quota modules are missing: sudo apt install -y linux-modules-extra-$(uname -r)
+=====================================================================

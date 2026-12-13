@@ -1,0 +1,35 @@
+{% extends "base.html" %}{% block content %}
+<div class="row g-3">
+<div class="col-lg-4"><div class="card"><div class="card-header">Add Samba user</div><div class="card-body">
+ <div class="mb-2"><label class="form-label">Username</label><input id="n_name" class="form-control" placeholder="e.g. alice" maxlength="31"></div>
+ <div class="mb-2"><label class="form-label">Password (min 8)</label><input id="n_pw" type="password" class="form-control" autocomplete="new-password"></div>
+ <div class="mb-3"><label class="form-label">Dashboard role</label><select id="n_role" class="form-select"><option value="user">User (own files &amp; quota only)</option><option value="admin">Admin (full dashboard)</option></select></div>
+ <button id="b_add" class="btn btn-primary w-100">Create user</button>
+ <div class="form-text mt-2">The same password is used for Windows file sharing and the dashboard login.</div></div></div></div>
+<div class="col-lg-8"><div class="card"><div class="card-header">Users</div><div class="table-responsive">
+ <table class="table mb-0"><thead><tr><th>User</th><th>Samba</th><th>Role</th><th class="text-end">Actions</th></tr></thead><tbody id="rows"></tbody></table></div></div></div></div>
+{% endblock %}
+{% block scripts %}<script>
+const ME={{ user|tojson }};
+async function load(){
+ const d=await api('GET','/api/users');
+ rows.innerHTML=d.users.length?d.users.map(u=>`<tr><td><b>${esc(u.username)}</b></td>
+  <td>${badge(u.status,u.status==='active'?'success':'secondary')}</td>
+  <td>${u.dashboard_login?`<select class="form-select form-select-sm w-auto" data-role="${esc(u.username)}"><option ${u.role==='user'?'selected':''} value="user">user</option><option ${u.role==='admin'?'selected':''} value="admin">admin</option></select>`:'<span class="text-muted small">no dashboard login</span>'}</td>
+  <td class="text-end text-nowrap">
+   <button class="btn btn-sm btn-outline-secondary" data-pw="${esc(u.username)}">Password</button>
+   ${u.status==='disabled'?`<button class="btn btn-sm btn-outline-success" data-en="${esc(u.username)}">Enable</button>`:`<button class="btn btn-sm btn-outline-warning" data-dis="${esc(u.username)}" ${u.username===ME?'disabled':''}>Disable</button>`}
+   <button class="btn btn-sm btn-outline-danger" data-del="${esc(u.username)}" ${u.username===ME?'disabled':''}>Delete</button></td></tr>`).join(''):empty(4,'No users yet');
+}
+const refresh=()=>load().catch(e=>toast(e.message,'danger'));
+b_add.onclick=e=>act(e.target,()=>api('POST','/api/users',{username:n_name.value.trim(),password:n_pw.value,role:n_role.value}),()=>{n_name.value='';n_pw.value='';return load();});
+rows.addEventListener('click',e=>{
+ const b=e.target.closest('button');if(!b)return;const d=b.dataset;
+ if(d.pw){const p=prompt('New password for '+d.pw+' (min 8 characters):');if(p)act(b,()=>api('POST',`/api/users/${d.pw}/password`,{password:p}),load);}
+ if(d.dis&&confirm('Disable '+d.dis+'? They will not be able to connect.'))act(b,()=>api('POST',`/api/users/${d.dis}/disable`),load);
+ if(d.en)act(b,()=>api('POST',`/api/users/${d.en}/enable`),load);
+ if(d.del&&confirm('Delete user '+d.del+'? Their files stay on disk but the account is removed.'))act(b,()=>api('DELETE','/api/users/'+d.del),load);
+});
+rows.addEventListener('change',e=>{const s=e.target.closest('select[data-role]');if(s)act(null,()=>api('POST',`/api/users/${s.dataset.role}/role-${s.value}`),load);});
+refresh();
+</script>{% endblock %}

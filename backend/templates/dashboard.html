@@ -1,0 +1,54 @@
+{% extends "base.html" %}{% block content %}
+<div class="card mb-3 border-primary"><div class="card-body">
+ <div class="fw-semibold mb-1">&#128187; Connect from Windows</div>
+ <div class="small text-muted mb-2">Open File Explorer, click the address bar, paste one of these and press Enter. Sign in with your dashboard username and password.</div>
+ <div id="connect"></div></div></div>
+<div class="row g-3 mb-3">
+ <div class="col-6 col-xl-3"><div class="card p-3 stat"><div class="ico bg-c1">&#128101;</div><div><div class="num" id="s_users">-</div><div class="lbl">Samba users</div></div></div></div>
+ <div class="col-6 col-xl-3"><div class="card p-3 stat"><div class="ico bg-c2">&#128193;</div><div><div class="num" id="s_shares">-</div><div class="lbl">Shared folders</div></div></div></div>
+ <div class="col-6 col-xl-3"><div class="card p-3 stat"><div class="ico bg-c3">&#128279;</div><div><div class="num" id="s_conns">-</div><div class="lbl">Active connections</div></div></div></div>
+ <div class="col-6 col-xl-3"><div class="card p-3 stat"><div class="ico bg-c4">&#128737;</div><div><div class="num" id="s_ips">-</div><div class="lbl">IP rules (allow / block)</div></div></div></div>
+</div>
+<div class="row g-3 mb-3">
+ <div class="col-lg-4"><div class="card h-100"><div class="card-header">Disk usage</div><div class="card-body"><canvas id="ch_disk" height="200"></canvas><div class="text-center small text-muted mt-2" id="disk_txt"></div></div></div></div>
+ <div class="col-lg-4"><div class="card h-100"><div class="card-header">Usage per user (MB)</div><div class="card-body"><canvas id="ch_users" height="200"></canvas></div></div></div>
+ <div class="col-lg-4"><div class="card h-100"><div class="card-header">Folder sizes (MB)</div><div class="card-body"><canvas id="ch_shares" height="200"></canvas></div></div></div>
+</div>
+<div class="row g-3 mb-3">
+ <div class="col-lg-4"><div class="card h-100"><div class="card-header">System health</div><div class="card-body" id="health"></div></div></div>
+ <div class="col-lg-4"><div class="card h-100"><div class="card-header">Backup status</div><div class="card-body" id="backup"></div></div></div>
+ <div class="col-lg-4"><div class="card h-100"><div class="card-header">Active connections</div><div class="card-body p-0"><table class="table mb-0"><thead><tr><th>User</th><th>Machine</th><th>Protocol</th></tr></thead><tbody id="conns"></tbody></table></div></div></div>
+</div>
+<div class="card mb-3"><div class="card-header d-flex justify-content-between">Recent file activity <a href="/activity" class="small">View all</a></div>
+ <div class="table-responsive"><table class="table mb-0"><thead><tr><th>Time</th><th>User</th><th>IP</th><th>Share</th><th>Action</th><th>File</th></tr></thead><tbody id="recent"></tbody></table></div></div>
+<div class="card"><div class="card-header">Quota warnings</div><div class="card-body" id="warns"></div></div>
+{% endblock %}
+{% block scripts %}<script>
+let charts={};
+function chart(id,cfg){charts[id]?.destroy();charts[id]=new Chart(document.getElementById(id),cfg);}
+const MB=n=>+(n/1048576).toFixed(2);
+async function load(){
+ let d;try{d=await api('GET','/api/overview');}catch(e){toast(e.message,'danger');return;}
+ connect.innerHTML=(d.server_ips.length&&d.share_names.length)?d.server_ips.map(i=>`<div class="mb-1"><span class="badge text-bg-secondary me-2">${esc(i.iface)}</span>`+d.share_names.map(n=>`<code class="me-3 user-select-all">\\\\${esc(i.ip)}\\${esc(n)}</code>`).join('')+`<span class="text-muted small">dashboard: http://${esc(i.ip)}:5000</span></div>`).join(''):'<span class="text-muted">Create a shared folder first (Shared Folders page).</span>';
+ s_users.textContent=d.users_total;s_shares.textContent=d.shares_total;s_conns.textContent=d.connections.length;
+ s_ips.textContent=d.ips_allow+' / '+d.ips_block;
+ const sy=d.system;
+ chart('ch_disk',{type:'doughnut',data:{labels:['Used','Free'],datasets:[{data:[sy.disk_used,sy.disk_total-sy.disk_used],backgroundColor:['#2f6fed','#e5e7eb']}]},options:{plugins:{legend:{position:'bottom'}}}});
+ disk_txt.textContent=fmtBytes(sy.disk_used)+' of '+fmtBytes(sy.disk_total)+' ('+sy.disk_path+')';
+ chart('ch_users',{type:'bar',data:{labels:d.quotas.map(q=>q.username),datasets:[{label:'Used',data:d.quotas.map(q=>MB(q.used)),backgroundColor:'#10b981'},{label:'Limit',data:d.quotas.map(q=>q.limit_mb||null),backgroundColor:'#f59e0b'}]},options:{plugins:{legend:{position:'bottom'}},scales:{y:{beginAtZero:true}}}});
+ chart('ch_shares',{type:'bar',data:{labels:d.shares.map(s=>s.name),datasets:[{label:'Size',data:d.shares.map(s=>MB(s.used)),backgroundColor:'#8b5cf6'}]},options:{plugins:{legend:{display:false}},scales:{y:{beginAtZero:true}}}});
+ const row=(n,ok)=>`<div class="d-flex justify-content-between py-1"><span>${n}</span><span><span class="dot ${ok?'on':'off'}"></span>${ok?'running':'stopped'}</span></div>`;
+ health.innerHTML=row('Samba (smbd)',sy.smbd)+row('NetBIOS (nmbd)',sy.nmbd)+row('Cron (schedules)',sy.cron)+row('rsyslog (activity log)',sy.rsyslog)+
+  `<hr class="my-2"><div class="small">Uptime: <b>${fmtUptime(sy.uptime_s)}</b><br>Load: <b>${sy.load.join(' / ')}</b><br>Memory: <b>${fmtBytes(sy.mem_used)}</b> of ${fmtBytes(sy.mem_total)}</div>
+  <button class="btn btn-sm btn-outline-danger mt-2" id="b_restart">Restart Samba</button>`;
+ b_restart.onclick=e=>{if(confirm('Restart Samba now? Active transfers will be interrupted.'))act(e.target,()=>api('POST','/api/system/restart-samba'),load);};
+ const lb=d.last_backup;
+ backup.innerHTML=(lb?`<div>${badge(lb.status,lb.status==='OK'?'success':'danger')} ${esc(lb.share)}<div class="small text-muted">${esc(lb.time)} - ${esc(lb.message)}</div></div>`:'<div class="text-muted">No backups yet.</div>')+
+  `<div class="small mt-2">Schedule: <b>${esc(d.schedule||'off')}</b></div><a class="btn btn-sm btn-primary mt-2" href="/backups">Manage backups</a>`;
+ conns.innerHTML=d.connections.length?d.connections.map(c=>`<tr><td>${esc(c.username)}</td><td>${esc(c.machine)}</td><td>${esc(c.protocol)}</td></tr>`).join(''):empty(3,'No active connections');
+ recent.innerHTML=d.recent.length?d.recent.map(r=>`<tr><td class="text-nowrap">${esc(r.ts)}</td><td>${esc(r.user)}</td><td>${esc(r.ip)}</td><td>${esc(r.share)}</td><td>${actionBadge(r.action)}</td><td class="path">${esc(r.path)}</td></tr>`).join(''):empty(6,'No activity recorded yet');
+ const w=d.quotas.filter(q=>q.level==='warning'||q.level==='danger');
+ warns.innerHTML=w.length?w.map(q=>`<div class="alert alert-${q.level==='danger'?'danger':'warning'} py-2 mb-2"><b>${esc(q.username)}</b> has used ${q.percent}% of the ${q.limit_mb} MB limit (${fmtBytes(q.used)}).</div>`).join(''):'<span class="text-muted">All users are within their limits.</span>';
+}
+load();setInterval(load,15000);
+</script>{% endblock %}

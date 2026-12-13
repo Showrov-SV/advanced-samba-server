@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>First-time setup - Advance Samba</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='vendor/bootstrap.min.css') }}">
+<link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}"></head>
+<body><div class="login-wrap"><div class="card login-card p-4" style="width:min(460px,94vw)">
+<h4 class="mb-1">Welcome &#128075;</h4>
+<p class="text-muted">First-time setup. Create your administrator account. This one username and password works for <b>both</b> this dashboard and Windows File Explorer.</p>
+{% if error %}<div class="alert alert-danger py-2">{{ error }}</div>{% endif %}
+<form method="post" autocomplete="off">
+<div class="mb-3"><label class="form-label">Username</label><input name="username" class="form-control" required autofocus autocapitalize="none" placeholder="e.g. sambaadmin" value="{{ request.form.get('username','') }}"></div>
+<div class="mb-3"><label class="form-label">Password (at least 8 characters)</label><input name="password" type="password" class="form-control" required minlength="8"></div>
+<div class="mb-3"><label class="form-label">Repeat password</label><input name="password2" type="password" class="form-control" required minlength="8"></div>
+<button class="btn btn-primary w-100">Create account &amp; start</button></form>
+<p class="small text-muted mt-3 mb-0">A shared folder called <b>shared</b> is created for you automatically.
+{% if ips %}After setup, open it in Windows at <code>\\{{ ips[0].ip }}\shared</code>.{% endif %}</p></div></div></body></html>

@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="csrf" content="{{ csrf }}">
+<title>{{ title }} - Advance Samba</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='vendor/bootstrap.min.css') }}">
+<link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+</head><body>
+{% set nav = [('index','/','Overview','&#9632;'),('users_page','/users','Users','&#128101;'),('shares_page','/shares','Shared Folders','&#128193;'),('quotas_page','/quotas','Quotas','&#128200;'),('backups_page','/backups','Backups','&#128190;'),('activity_page','/activity','File Activity','&#128221;'),('network_page','/network','IP Access','&#128737;')] %}
+<aside class="sidebar">
+  <div class="brand">Advance Samba<small>File server dashboard</small></div>
+  <nav class="nav flex-column">
+  {% if role == 'admin' %}{% for ep,href,label,ico in nav %}
+    <a class="nav-link {{ 'active' if request.endpoint == ep }}" href="{{ href }}"><span>{{ ico|safe }}</span>{{ label }}</a>
+  {% endfor %}{% endif %}
+    <a class="nav-link {{ 'active' if request.endpoint == 'me_page' }}" href="/me"><span>&#128100;</span>My Account</a>
+  </nav>
+  <div class="who">Signed in as <b>{{ user }}</b> <span class="badge text-bg-secondary">{{ role }}</span>
+    <div class="mt-2"><a class="btn btn-sm btn-outline-light w-100" href="/logout">Log out</a></div></div>
+</aside>
+<main class="main">
+  <div class="topbar"><div class="d-flex align-items-center gap-2">
+    <button class="btn btn-outline-secondary menu-btn">&#9776;</button><h1>{{ title }}</h1></div>
+    <div id="top_actions"></div></div>
+  {% block content %}{% endblock %}
+</main>
+<div id="toasts"></div>
+<script src="{{ url_for('static', filename='vendor/bootstrap.bundle.min.js') }}"></script>
+<script src="{{ url_for('static', filename='vendor/chart.umd.js') }}"></script>
+<script src="{{ url_for('static', filename='js/app.js') }}"></script>
+{% block scripts %}{% endblock %}
+</body></html>

@@ -1,0 +1,31 @@
+{% extends "base.html" %}{% block content %}
+<div class="row g-3 mb-3">
+<div class="col-lg-6"><div class="card h-100"><div class="card-header">Back up now</div><div class="card-body">
+ <div class="input-group"><select id="b_share" class="form-select"><option value="all">All shared folders</option></select><button id="b_run" class="btn btn-primary">Run backup</button></div>
+ <div class="form-text">Backups are compressed .tar.gz files kept in /var/backups/advance-samba (last 10 per folder are kept).</div></div></div></div>
+<div class="col-lg-6"><div class="card h-100"><div class="card-header">Automatic schedule (cron)</div><div class="card-body">
+ <div class="input-group"><select id="c_freq" class="form-select"><option value="off">Off</option><option value="hourly">Hourly</option><option value="daily">Daily</option><option value="weekly">Weekly (Sunday)</option></select>
+ <input id="c_time" type="time" class="form-control" value="02:00"><button id="c_save" class="btn btn-primary">Save</button></div>
+ <div class="form-text" id="c_now"></div></div></div></div></div>
+<div class="card mb-3"><div class="card-header">Available backups (restore points)</div><div class="table-responsive"><table class="table mb-0"><thead><tr><th>File</th><th>Size</th><th>Created</th><th class="text-end">Actions</th></tr></thead><tbody id="files"></tbody></table></div></div>
+<div class="card"><div class="card-header">History</div><div class="table-responsive"><table class="table mb-0"><thead><tr><th>Time</th><th>Status</th><th>Folder</th><th>File</th><th>Size</th><th>Message</th></tr></thead><tbody id="hist"></tbody></table></div></div>
+{% endblock %}
+{% block scripts %}<script>
+async function load(){
+ const [b,s]=await Promise.all([api('GET','/api/backups'),api('GET','/api/shares')]);
+ const cur=b_share.value;b_share.innerHTML='<option value="all">All shared folders</option>'+s.shares.map(x=>`<option>${esc(x.name)}</option>`).join('');b_share.value=cur||'all';
+ c_freq.value=b.schedule.frequency;if(b.schedule.time!=='-')c_time.value=b.schedule.time;
+ c_now.textContent='Current schedule: '+(b.schedule.frequency==='off'?'disabled':b.schedule.frequency+' at '+b.schedule.time);
+ files.innerHTML=b.files.length?b.files.map(f=>`<tr><td class="path">${esc(f.file)}</td><td>${fmtBytes(f.size)}</td><td>${esc(f.time)}</td><td class="text-end text-nowrap">
+  <button class="btn btn-sm btn-outline-primary" data-restore="${esc(f.file)}">Restore</button> <button class="btn btn-sm btn-outline-danger" data-del="${esc(f.file)}">Delete</button></td></tr>`).join(''):empty(4,'No backups yet');
+ const k={OK:'success',FAIL:'danger',RESTORE:'primary',DELETE:'secondary'};
+ hist.innerHTML=b.history.length?b.history.map(h=>`<tr><td class="text-nowrap">${esc(h.time)}</td><td>${badge(h.status,k[h.status]||'secondary')}</td><td>${esc(h.share)}</td><td class="path">${esc(h.file)}</td><td>${h.size?fmtBytes(h.size):''}</td><td>${esc(h.message)}</td></tr>`).join(''):empty(6,'No history yet');
+}
+const refresh=()=>load().catch(e=>toast(e.message,'danger'));
+b_run.onclick=e=>act(e.target,()=>api('POST','/api/backups/run',{share:b_share.value}),load);
+c_save.onclick=e=>act(e.target,()=>api('POST','/api/backups/schedule',{frequency:c_freq.value,time:c_time.value}),load);
+document.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;
+ if(b.dataset.restore&&confirm('Restore '+b.dataset.restore+'?\n\nFiles from the backup will be copied back into the folder, overwriting files with the same name. Other files are kept.'))act(b,()=>api('POST','/api/backups/restore',{file:b.dataset.restore,confirm:true}),load);
+ if(b.dataset.del&&confirm('Delete this backup permanently?'))act(b,()=>api('DELETE','/api/backups/'+b.dataset.del),load);});
+refresh();
+</script>{% endblock %}

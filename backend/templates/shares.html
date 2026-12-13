@@ -1,0 +1,27 @@
+{% extends "base.html" %}{% block content %}
+<div class="card mb-3"><div class="card-header">Create shared folder</div><div class="card-body">
+ <div class="row g-2"><div class="col-md-4"><input id="s_name" class="form-control" placeholder="folder name e.g. projects" maxlength="32"></div>
+ <div class="col-md-5"><input id="s_comment" class="form-control" placeholder="description (optional)" maxlength="80"></div>
+ <div class="col-md-3"><button id="b_add" class="btn btn-primary w-100">Create</button></div></div>
+ <div class="form-text">Windows path will be <code>\\{{ request.host.split(':')[0] }}\name</code>. New folders start with no access - assign users below.</div></div></div>
+<div id="list"></div>
+{% endblock %}
+{% block scripts %}<script>
+let USERS=[];
+async function load(){
+ const [s,u]=await Promise.all([api('GET','/api/shares'),api('GET','/api/users')]);USERS=u.users.map(x=>x.username);
+ list.innerHTML=s.shares.length?s.shares.map(sh=>`<div class="card mb-3"><div class="card-header d-flex justify-content-between align-items-center">
+  <span><b>${esc(sh.name)}</b> <span class="text-muted small">${esc(sh.comment)}</span></span>
+  <span><span class="small text-muted me-2">${fmtBytes(sh.used)}</span><button class="btn btn-sm btn-outline-danger" data-del="${esc(sh.name)}">Remove share</button></span></div>
+  <div class="card-body"><div class="path text-muted mb-2">${esc(sh.path)}</div>
+  <table class="table table-sm"><thead><tr><th>User</th><th>Access</th></tr></thead><tbody>
+  ${USERS.map(un=>`<tr><td>${esc(un)}</td><td><select class="form-select form-select-sm w-auto" data-share="${esc(sh.name)}" data-user="${esc(un)}">
+   ${[['none','No access'],['ro','Read only'],['rw','Read / Write']].map(([v,l])=>`<option value="${v}" ${(sh.perms[un]||'none')===v?'selected':''}>${l}</option>`).join('')}</select></td></tr>`).join('')||'<tr><td class="text-muted">Create a user first.</td></tr>'}
+  </tbody></table></div></div>`).join(''):'<div class="empty">No shared folders yet.</div>';
+}
+const refresh=()=>load().catch(e=>toast(e.message,'danger'));
+b_add.onclick=e=>act(e.target,()=>api('POST','/api/shares',{name:s_name.value.trim(),comment:s_comment.value.trim()}),()=>{s_name.value='';s_comment.value='';return load();});
+list.addEventListener('change',e=>{const s=e.target.closest('select[data-share]');if(s)act(null,()=>api('POST',`/api/shares/${s.dataset.share}/perm`,{user:s.dataset.user,mode:s.value}),load);});
+list.addEventListener('click',e=>{const b=e.target.closest('button[data-del]');if(b&&confirm('Stop sharing "'+b.dataset.del+'"? Files stay on disk, but nobody can reach them through Samba.'))act(b,()=>api('DELETE','/api/shares/'+b.dataset.del),load);});
+refresh();
+</script>{% endblock %}

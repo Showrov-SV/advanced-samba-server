@@ -1,0 +1,25 @@
+{% extends "base.html" %}{% block content %}
+<div class="alert alert-warning py-2"><b>Careful:</b> as soon as you add an <u>Allow</u> rule, <u>only</u> the allowed addresses (plus the server itself) can use Samba. Your browser is connecting from <b id="your_ip"></b>. Samba file access and dashboard access are separate: this page never blocks the dashboard.</div>
+<div class="row g-3">
+<div class="col-lg-4"><div class="card"><div class="card-header">Add rule</div><div class="card-body">
+ <div class="mb-2"><label class="form-label">IP address or range</label><input id="ip" class="form-control" placeholder="192.168.56.1 or 192.168.56.0/24"></div>
+ <div class="d-flex gap-2"><button id="b_allow" class="btn btn-success flex-fill">Allow</button><button id="b_block" class="btn btn-danger flex-fill">Block</button></div>
+ <hr><div class="small">Firewall (UFW): <span id="ufw" class="badge text-bg-secondary">?</span><div class="text-muted mt-1" id="ufw_note"></div></div></div></div></div>
+<div class="col-lg-8"><div class="row g-3">
+ <div class="col-md-6"><div class="card"><div class="card-header text-success">Allowed IPs</div><ul class="list-group list-group-flush" id="l_allow"></ul></div></div>
+ <div class="col-md-6"><div class="card"><div class="card-header text-danger">Blocked IPs</div><ul class="list-group list-group-flush" id="l_block"></ul></div></div></div></div></div>
+{% endblock %}
+{% block scripts %}<script>
+async function load(){
+ const d=await api('GET','/api/ips');your_ip.textContent=d.your_ip;
+ ufw.textContent=d.ufw;ufw.className='badge text-bg-'+(d.ufw==='active'?'success':'secondary');
+ ufw_note.textContent=d.ufw==='active'?'Rules are also added to UFW (ports 139 and 445).':'UFW is off, so rules are enforced by Samba only (hosts allow / hosts deny). See RUN_GUIDE.txt to enable UFW safely.';
+ for(const t of ['allow','block']){const r=d.rules.filter(x=>x.type===t);
+  document.getElementById('l_'+t).innerHTML=r.length?r.map(x=>`<li class="list-group-item d-flex justify-content-between align-items-center"><span class="path">${esc(x.value)}</span><button class="btn btn-sm btn-outline-secondary" data-rm="${esc(x.value)}">Remove</button></li>`).join(''):'<li class="list-group-item text-muted">None</li>';}
+}
+const refresh=()=>load().catch(e=>toast(e.message,'danger'));
+const add=(t)=>e=>act(e.target,()=>api('POST','/api/ips',{type:t,value:ip.value.trim()}),()=>{ip.value='';return load();});
+b_allow.onclick=add('allow');b_block.onclick=add('block');
+document.addEventListener('click',e=>{const b=e.target.closest('button[data-rm]');if(b&&confirm('Remove rule for '+b.dataset.rm+'?'))act(b,()=>api('DELETE','/api/ips',{value:b.dataset.rm}),load);});
+refresh();
+</script>{% endblock %}
